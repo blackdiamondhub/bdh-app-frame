@@ -1183,41 +1183,93 @@ class TileTests(Base):
 
 
 class TokenTests(SimpleTestCase):
+    class Conn:
+        """A TV's websocket that sends ``events`` (``None`` = no answer: timeout)."""
+
+        def __init__(self, events):
+            self.events = list(events)
+            self.timeout = None
+            self.closed = False
+
+        def recv(self):
+            import json
+            ev = self.events.pop(0) if self.events else None
+            if ev is None:
+                raise TimeoutError("timed out")
+            return json.dumps(ev if isinstance(ev, dict) else {"event": ev})
+
+        def settimeout(self, t):
+            self.timeout = t
+
+        def close(self):
+            self.closed = True
+
+    def tv(self, *scripts):
+        """Patch the connector: the n-th open gets ``scripts[n]``. Returns the opens made."""
+        opens = []
+
+        def connect(url, timeout):
+            conn = self.Conn(scripts[len(opens)])
+            opens.append({"token": "token=" in url, "timeout": timeout, "conn": conn})
+            return conn
+
+        p = patch.object(tvlib, "_connect", connect)
+        p.start()
+        self.addCleanup(p.stop)
+        return opens
+
+    OK = ["ms.channel.connect", "ms.channel.ready"]
+
     def test_open_waits_long_enough_to_press_allow(self):
         """Opening waits ALLOW_WAIT (someone may be walking to the remote); after that each
         call uses the normal timeout."""
-        seen = {}
-
-        class Conn:
-            def settimeout(self, t):
-                seen["sock"] = t
-
-        class Art:
-            token = "tok"
-            connection = None
-
-            def __init__(self, timeout):
-                self.timeout = timeout
-
-            def open(self):
-                seen["open"] = self.timeout
-                self.connection = Conn()
-
-            def get_artmode(self):
-                seen["call"] = self.timeout
-                return "on"
-
-        class WS:
-            def __init__(self, host, **kw):
-                self.kw = kw
-
-            def art(self):
-                return Art(self.kw["timeout"])
-
-        with patch("samsungtvws.SamsungTVWS", WS):
-            self.assertTrue(tvlib.FrameClient("10.0.0.1", "tok").art_mode())
+        opens = self.tv(self.OK)
+        art = tvlib.FrameClient("10.0.0.1", "tok")._conn()
         self.assertEqual(tvlib.ALLOW_WAIT, 60)
-        self.assertEqual(seen, {"open": tvlib.ALLOW_WAIT, "call": tvlib.TIMEOUT, "sock": tvlib.TIMEOUT})
+        self.assertEqual(opens[0]["timeout"], tvlib.ALLOW_WAIT)
+        self.assertEqual((opens[0]["conn"].timeout, art.timeout), (tvlib.TIMEOUT, tvlib.TIMEOUT))
+        self.assertIs(art.connection, opens[0]["conn"])
+
+    def test_connects_without_the_token_first(self):
+        """The Living Room TV refuses Frame's token after every wake (and puts the Allow
+        prompt up) but always lets a token-less Frame in, as do TVs on Frame's subnet."""
+        opens = self.tv(self.OK)
+        tvlib.FrameClient("10.0.0.1", "tok")._conn()
+        self.assertEqual([o["token"] for o in opens], [False])
+
+    def test_falls_back_to_the_token_if_the_tv_refuses(self):
+        opens = self.tv(["ms.channel.unauthorized"], self.OK)
+        tvlib.FrameClient("10.0.0.1", "tok")._conn()
+        self.assertEqual([o["token"] for o in opens], [False, True])
+        self.assertTrue(opens[0]["conn"].closed)
+
+    def test_refused_both_ways_is_not_paired(self):
+        self.tv(["ms.channel.unauthorized"], ["ms.channel.unauthorized"])
+        self.assertRaises(tvlib.NotPaired, tvlib.FrameClient("10.0.0.1", "tok").art_mode)
+        self.tv(["ms.channel.unauthorized"])
+        self.assertRaises(tvlib.NotPaired, tvlib.FrameClient("10.0.0.1", "")._conn)
+
+    def test_chatter_before_connect_is_skipped(self):
+        """Right after a wake the TV sends d2d_service_message before ms.channel.connect;
+        after the last connection closed it sends ms.channel.clientDisconnect first.
+        samsungtvws failed on these and Frame took them for the Allow prompt (30 min back-off)."""
+        d2d = {"event": "d2d_service_message", "data": '{"event": "slideshow_image_changed"}'}
+        for script in ([d2d, d2d] + self.OK,
+                       [{"event": "ms.channel.clientDisconnect", "data": {}}] + self.OK,
+                       ["ms.channel.connect", "ms.channel.clientConnect", d2d, "ms.channel.ready"]):
+            opens = self.tv(script)
+            art = tvlib.FrameClient("10.0.0.1", "tok")._conn()
+            self.assertIs(art.connection, opens[0]["conn"])
+
+    def test_prompt_timing_out_is_waiting_for_allow(self):
+        """While the TV shows its Allow prompt it sends d2d events, then ms.channel.timeOut
+        after 30 s; or Frame's own wait runs out first."""
+        d2d = {"event": "d2d_service_message", "data": "{}"}
+        for script in ([d2d, d2d, "ms.channel.timeOut"], [d2d, None]):
+            opens = self.tv(script)
+            self.assertRaises(tvlib.WaitingForAllow, tvlib.FrameClient("10.0.0.1", "tok").art_mode)
+            self.assertEqual(len(opens), 1)  # never a second prompt on top
+            self.assertTrue(opens[0]["conn"].closed)
 
     def test_client_notices_a_new_token(self):
         class Art:
@@ -1237,12 +1289,9 @@ class TokenTests(SimpleTestCase):
         self.assertIsNone(c2.new_token)
 
     def test_no_answer_while_opening_is_the_allow_prompt(self):
-        """A TV showing its Allow prompt never sends ms.channel.connect: the open times out,
-        or the TV sends some other event first. Once connected, a timeout is just a timeout."""
+        """A TV showing its Allow prompt never sends ms.channel.connect, so the open times
+        out. Once connected, a timeout is just a timeout."""
         class WebSocketTimeoutException(Exception):
-            pass
-
-        class ConnectionFailure(Exception):
             pass
 
         def art(exc, connection=None):
@@ -1251,8 +1300,7 @@ class TokenTests(SimpleTestCase):
             return type("Art", (), {"token": "tok", "connection": connection, "get_artmode": boom,
                                     "close": lambda self: None})()
 
-        for exc in (WebSocketTimeoutException("Connection timed out"), TimeoutError("timed out"),
-                    ConnectionFailure({"event": "d2d_service_message"})):
+        for exc in (WebSocketTimeoutException("Connection timed out"), TimeoutError("timed out")):
             c = tvlib.FrameClient("10.0.0.1", "tok")
             c._art = art(exc)
             self.assertRaises(tvlib.WaitingForAllow, c.art_mode)
