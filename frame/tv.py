@@ -256,10 +256,23 @@ def power_on(host, token="", ip_token="", mac=""):
 
 
 def _asking(exc):
-    """While a TV shows its Allow prompt, opening the channel times out, or the TV
-    sends some other event (d2d_service_message) instead of ms.channel.connect."""
+    """While a TV shows its Allow prompt, opening the channel gets no answer."""
     return (isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
-            or type(exc).__name__ in ("WebSocketTimeoutException", "ConnectionFailure"))
+            or type(exc).__name__ == "WebSocketTimeoutException")
+
+
+class _Refused(Exception):
+    """The TV sent ms.channel.unauthorized while opening."""
+
+
+def _connect(url, timeout):
+    """Open the raw websocket (tests replace this)."""
+    import ssl
+
+    import websocket
+
+    return websocket.create_connection(url, timeout, sslopt={"cert_reqs": ssl.CERT_NONE},
+                                       connection="Connection: Upgrade")
 
 
 class FrameClient:
@@ -285,18 +298,57 @@ class FrameClient:
                 pass
 
     def _conn(self):
-        if self._art is None:
-            from samsungtvws import SamsungTVWS
+        """Connect without the token first, then with it if the TV refuses.
 
-            # Open with room for someone to press Allow, then go back to the normal timeout.
-            tv = SamsungTVWS(self.host, port=8002, token=self.token or None, name=CLIENT_NAME,
-                             timeout=ALLOW_WAIT)
-            self._art = tv.art()
-            self._art.open()
-            self._art.timeout = TIMEOUT
-            if self._art.connection is not None:
-                self._art.connection.settimeout(TIMEOUT)
+        A TV on Frame's own subnet trusts Frame by its MAC and lets it in with no token. The
+        Living Room TV (Frame reaches it on its own VLAN) refuses the token after every wake
+        from standby and puts the Allow prompt up, but always lets a token-less client in.
+        """
+        if self._art is None:
+            try:
+                self._art = self._open(None)
+            except _Refused as exc:
+                if not self.token:
+                    raise NotPaired(str(exc)) from exc
+                try:
+                    self._art = self._open(self.token)
+                except _Refused as exc2:
+                    raise NotPaired(str(exc2)) from exc2
         return self._art
+
+    def _open(self, token):
+        """samsungtvws's open(), but it skips whatever the TV sends before
+        ms.channel.connect (d2d_service_message right after a wake, clientDisconnect after
+        the last connection closed) instead of failing on it, and reads ms.channel.timeOut
+        as the TV's Allow prompt expiring. Waits :data:`ALLOW_WAIT` so someone can press
+        Allow, then goes back to the normal timeout."""
+        from samsungtvws import SamsungTVWS, helper
+
+        art = SamsungTVWS(self.host, port=8002, token=token, name=CLIENT_NAME, timeout=TIMEOUT).art()
+        conn = _connect(art._format_websocket_url(art.endpoint), ALLOW_WAIT)
+        try:
+            connected = False
+            while True:
+                msg = helper.process_api_response(conn.recv())
+                event = msg.get("event") if isinstance(msg, dict) else None
+                if event == "ms.channel.unauthorized":
+                    raise _Refused(str(msg))
+                if event == "ms.channel.timeOut":
+                    raise WaitingForAllow("Nobody pressed Allow on the TV")
+                if event == "ms.channel.connect":
+                    art._check_for_token(msg)
+                    connected = True
+                elif event == "ms.channel.ready" and connected:
+                    break
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        conn.settimeout(TIMEOUT)
+        art.connection = conn
+        return art
 
     def _call(self, fn, *args, deadline=None, **kw):
         self._expired = False
