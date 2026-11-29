@@ -3,6 +3,8 @@
 :class:`FrameClient` is the small surface the rest of Frame uses, so tests
 can swap in a fake with :func:`set_factory`.
 """
+import collections
+import json
 import logging
 import socket
 import threading
@@ -281,6 +283,43 @@ def _connect(url, timeout):
                                        connection="Connection: Upgrade")
 
 
+#: How many of the TV's recent messages a client remembers (logged when an upload loses its reply).
+HEARD_MAX = 50
+
+
+def _summary(raw):
+    """One TV message, shortened to what matters for diagnosis (no tokens)."""
+    try:
+        msg = json.loads(raw)
+        event = msg.get("event", "?")
+        if event != "d2d_service_message":
+            return event
+        data = json.loads(msg.get("data") or "{}")
+        parts = [data.get("event", "?")]
+        for key in ("request_id", "id", "content_id", "error_code"):
+            if data.get(key):
+                parts.append(f"{key}={data[key]}")
+        return " ".join(parts)
+    except Exception:  # noqa: BLE001 - binary or unexpected frames
+        return f"<{type(raw).__name__} {len(raw) if hasattr(raw, '__len__') else '?'}>"
+
+
+class _Recorder:
+    """The websocket, but every message the TV sends is noted in ``heard``."""
+
+    def __init__(self, conn, heard):
+        self._conn = conn
+        self._heard = heard
+
+    def recv(self):
+        raw = self._conn.recv()
+        self._heard.append((time.monotonic(), _summary(raw)))
+        return raw
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 class FrameClient:
     """One TV's art channel. Not thread-safe; the worker owns it."""
 
@@ -292,6 +331,7 @@ class FrameClient:
         self.new_token = None
         self._art = None
         self._expired = False
+        self._heard = collections.deque(maxlen=HEARD_MAX)
 
     def _abort(self):
         """The call ran past its deadline: shut the socket so the blocked read fails."""
@@ -353,7 +393,7 @@ class FrameClient:
                 pass
             raise
         conn.settimeout(TIMEOUT)
-        art.connection = conn
+        art.connection = _Recorder(conn, self._heard)
         return art
 
     def _call(self, fn, *args, deadline=None, expired=TVError, **kw):
@@ -394,8 +434,16 @@ class FrameClient:
 
     def upload(self, data):
         # Never a matte: the art app crashes (error 40000) on a matted non-16:9 photo.
-        return self._call(lambda a: a.upload(data, file_type="JPEG", matte="none", portrait_matte="none"),
-                          deadline=UPLOAD_DEADLINE, expired=ReplyLost)
+        start = time.monotonic()
+        try:
+            return self._call(lambda a: a.upload(data, file_type="JPEG", matte="none", portrait_matte="none"),
+                              deadline=UPLOAD_DEADLINE, expired=ReplyLost)
+        except ReplyLost:
+            # Evidence for why the TV drops image_added: everything it sent during the upload.
+            heard = [f"+{t - start:.1f}s {what}" for t, what in self._heard if t >= start]
+            log.warning("%s never confirmed a %d byte upload; it sent %d messages meanwhile: %s",
+                        self.host, len(data), len(heard), "; ".join(heard) or "nothing")
+            raise
 
     def delete(self, content_ids):
         ids = list(content_ids)
