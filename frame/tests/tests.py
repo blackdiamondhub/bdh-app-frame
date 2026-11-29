@@ -58,8 +58,21 @@ class FakeTV:
         img.verify()
         if self.tv.get("on_upload"):
             self.tv["on_upload"]()
+        # A photo from an earlier lost upload turns up now.
+        self.tv["photos"] += self.tv.pop("late", [])
         self.tv["n"] += 1
         cid = f"MY_F{self.tv['n']:04d}"
+        # "kept": the TV keeps the photo but never confirms it; "dropped": it never arrives;
+        # "late": it arrives during the next upload.
+        lose = self.tv.get("lose") or [None]
+        mode = lose.pop(0)
+        if mode:
+            if mode == "kept":
+                self.tv["photos"].append(cid)
+            elif mode == "late":
+                self.tv.setdefault("late", []).append(cid)
+            self.tv["log"].append(("lost", cid))
+            raise tvlib.ReplyLost("The TV stopped answering")
         self.tv["photos"].append(cid)
         self.tv["log"].append(("upload", cid))
         return cid
@@ -244,6 +257,74 @@ class SyncTests(Base):
         self.assertIsNone(sync.uploading(t.id))
         t.refresh_from_db()
         self.assertEqual((t.online, t.error), (True, "The TV stopped answering"))
+
+    def lost(self, *modes):
+        """A TV with one photo of its own whose next uploads lose their reply as ``modes``."""
+        p = patch.object(sync, "LANDED_WAIT", 0)
+        p.start()
+        self.addCleanup(p.stop)
+        t = self.tv()
+        FakeTV.tvs[t.host]["lose"] = list(modes)
+        return t, FakeTV.tvs[t.host]
+
+    def assertExactlyPlaced(self, t, fake, photos):
+        """Every photo is on the TV once, Frame knows each one, and the TV's own photo stays."""
+        pl = list(Placement.objects.filter(tv=t).values_list("photo_id", "content_id"))
+        self.assertEqual(sorted(p for p, _ in pl), sorted(p.id for p in photos))
+        self.assertEqual(sorted(fake["photos"]), sorted(["MY_F0001"] + [c for _, c in pl]))
+
+    def test_photo_the_tv_kept_but_never_confirmed_is_adopted(self):
+        t, fake = self.lost(None, "kept", None)
+        photos = self.family(3)
+        self.assertTrue(sync.sync_tv(t))
+        self.assertExactlyPlaced(t, fake, photos)
+        self.assertEqual(sum(1 for e in fake["log"] if e[0] == "upload"), 2)  # not sent twice
+
+    def test_photo_that_never_arrived_goes_next_pass(self):
+        t, fake = self.lost("dropped")
+        photos = self.family(3)
+        self.assertFalse(sync.sync_tv(t))  # not cached as synced: the next pass comes right away
+        self.assertEqual(Placement.objects.filter(tv=t).count(), 2)
+        t.refresh_from_db()
+        self.assertEqual(t.error, "")
+        self.assertTrue(sync.sync_tv(t))
+        self.assertExactlyPlaced(t, fake, photos)
+
+    def test_photos_that_cant_be_told_apart_are_taken_off_and_sent_again(self):
+        # The first lost upload lands during the second, which loses its reply too.
+        t, fake = self.lost("late", "kept")
+        photos = self.family(3)
+        sync.sync_tv(t)
+        sync.sync_tv(t)
+        self.assertExactlyPlaced(t, fake, photos)
+
+    def test_photo_that_lands_after_the_last_upload_is_cleaned_up(self):
+        t, fake = self.lost(None, "dropped")
+        photos = self.family(2)
+
+        def lands_late(real=FakeTV.my_photos):
+            def my_photos(self):
+                if self.tv["log"] and self.tv["log"][-1] == ("lost", "MY_F0102"):
+                    self.tv["photos"].append("MY_F0102")  # turns up after Frame stopped looking
+                    self.tv["log"].append("arrived")
+                    return set(self.tv["photos"]) - {"MY_F0102"}
+                return real(self)
+            return my_photos
+
+        with patch.object(FakeTV, "my_photos", lands_late()):
+            self.assertFalse(sync.sync_tv(t))
+        self.assertNotIn("MY_F0102", fake["photos"])
+        self.assertTrue(sync.sync_tv(t))
+        self.assertExactlyPlaced(t, fake, photos)
+
+    def test_tv_that_never_confirms_fails_the_pass_without_leaving_strays(self):
+        t, fake = self.lost("dropped", "late", "dropped", None)
+        self.family(5)
+        self.assertFalse(sync.sync_tv(t))
+        t.refresh_from_db()
+        self.assertEqual(t.error, "The TV stopped answering")
+        self.assertEqual(sum(1 for e in fake["log"] if e[0] == "upload"), 0)
+        self.assertEqual(fake["photos"], ["MY_F0001"])  # the late one was taken off
 
     def test_photo_deleted_mid_sync_is_skipped(self):
         t = self.tv()
@@ -1171,6 +1252,36 @@ class DeadlineTests(SimpleTestCase):
         self.assertEqual(c._call(lambda art: "ok", deadline=0.2), "ok")
         t.sleep(0.4)
         self.assertFalse(gone.is_set())
+        self.assertNotIsInstance(self._stall(c, lambda: c.my_photos()), tvlib.ReplyLost)
+
+    def _stall(self, c, call):
+        """What ``call`` raises when the TV goes quiet on it."""
+        import threading
+
+        gone = threading.Event()
+
+        class Art:
+            connection = type("C", (), {"sock": type("S", (), {"shutdown": lambda s, how: gone.set()})()})()
+
+            def close(self):
+                pass
+
+            def stuck(self, *a, **kw):
+                gone.wait(5)
+                raise OSError("socket shut")
+
+            upload = available = stuck
+
+        c._art = Art()
+        with patch.object(tvlib, "UPLOAD_DEADLINE", 0.2), patch.object(tvlib, "CALL_DEADLINE", 0.2):
+            with self.assertRaises(tvlib.TVError) as cm:
+                call()
+        return cm.exception
+
+    def test_upload_the_tv_goes_quiet_on_is_a_lost_reply(self):
+        # Sync then looks for the photo on the TV instead of failing the pass.
+        c = tvlib.FrameClient("10.0.0.1", "tok")
+        self.assertIsInstance(self._stall(c, lambda: c.upload(b"jpeg")), tvlib.ReplyLost)
 
 
 class TileTests(Base):
