@@ -1283,6 +1283,52 @@ class DeadlineTests(SimpleTestCase):
         c = tvlib.FrameClient("10.0.0.1", "tok")
         self.assertIsInstance(self._stall(c, lambda: c.upload(b"jpeg")), tvlib.ReplyLost)
 
+    def test_lost_reply_logs_what_the_tv_sent(self):
+        # The evidence for why the TV sometimes never sends image_added.
+        import json
+        import threading
+
+        gone = threading.Event()
+
+        def d2d(**data):
+            return json.dumps({"event": "d2d_service_message", "data": json.dumps(data)})
+
+        class Conn:
+            sock = type("S", (), {"shutdown": lambda s, how: gone.set()})()
+            msgs = [json.dumps({"event": "ms.channel.connect", "data": {"token": "secret-token"}}),
+                    d2d(event="ready_to_use", request_id="r1"),
+                    d2d(event="go_to_standby"), b"\x00binary"]
+
+            def recv(self):
+                if self.msgs:
+                    return self.msgs.pop(0)
+                gone.wait(5)
+                raise OSError("socket shut")
+
+        c = tvlib.FrameClient("10.0.0.1", "tok")
+        c._heard.append((0, "before the upload"))
+
+        class Art:
+            connection = tvlib._Recorder(Conn(), c._heard)
+
+            def close(self):
+                pass
+
+            def upload(self, *a, **kw):
+                while True:
+                    self.connection.recv()
+
+        c._art = Art()
+        with patch.object(tvlib, "UPLOAD_DEADLINE", 0.3), self.assertLogs("frame.tv", "WARNING") as logs:
+            with self.assertRaises(tvlib.ReplyLost):
+                c.upload(b"jpeg")
+        text = "\n".join(logs.output)
+        self.assertIn("4 byte upload; it sent 4 messages", text)
+        for what in ("ms.channel.connect", "ready_to_use request_id=r1", "go_to_standby", "<bytes 7>"):
+            self.assertIn(what, text)
+        self.assertNotIn("secret-token", text)
+        self.assertNotIn("before the upload", text)
+
 
 class TileTests(Base):
     def test_tile_never_talks_about_tv_setup(self):
@@ -1339,7 +1385,7 @@ class TokenTests(SimpleTestCase):
         self.assertEqual(tvlib.ALLOW_WAIT, 60)
         self.assertEqual(opens[0]["timeout"], tvlib.ALLOW_WAIT)
         self.assertEqual((opens[0]["conn"].timeout, art.timeout), (tvlib.TIMEOUT, tvlib.TIMEOUT))
-        self.assertIs(art.connection, opens[0]["conn"])
+        self.assertIs(art.connection._conn, opens[0]["conn"])
 
     def test_connects_without_the_token_first(self):
         """The Living Room TV refuses Frame's token after every wake (and puts the Allow
@@ -1370,7 +1416,7 @@ class TokenTests(SimpleTestCase):
                        ["ms.channel.connect", "ms.channel.clientConnect", d2d, "ms.channel.ready"]):
             opens = self.tv(script)
             art = tvlib.FrameClient("10.0.0.1", "tok")._conn()
-            self.assertIs(art.connection, opens[0]["conn"])
+            self.assertIs(art.connection._conn, opens[0]["conn"])
 
     def test_prompt_timing_out_is_waiting_for_allow(self):
         """While the TV shows its Allow prompt it sends d2d events, then ms.channel.timeOut
