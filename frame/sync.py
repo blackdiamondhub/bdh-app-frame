@@ -1,7 +1,8 @@
 """Make each TV's My Photos match what Frame wants there.
 
 Deletes come first (privacy: family photos leave the TV before guest photos
-go up). Photos on the TV that Frame didn't upload are never touched.
+go up). Photos on the TV that Frame didn't upload are never touched (an upload the TV
+didn't confirm is found by what turned up on the TV while it was going up).
 """
 import logging
 import threading
@@ -22,7 +23,11 @@ PAIR_RESULT_FOR = 10 * 60
 #: A TV whose photos and slideshow haven't changed is only re-checked this
 #: often (every check opens a connection to the TV; they don't like many).
 RECHECK = 10 * 60
-
+#: Uploads the TV doesn't confirm (see tv.ReplyLost) before a pass gives up on it, and how
+#: long to look for the photo such an upload left on the TV.
+MAX_LOST = 3
+LANDED_WAIT = 15
+LANDED_POLL = 3
 _pair_tries = {}  # tv id -> time.monotonic() of the last ask
 _asking = {}  # tv id -> time.monotonic() a paired TV answered with its Allow prompt
 #: Shown under a paired TV that put up its Allow prompt for Frame.
@@ -231,9 +236,35 @@ def sync_tv(t, active=None, use=True):
             TV.objects.filter(id=t.id).update(token=client.new_token)
             t.token = client.new_token
     wanted = service.wanted_on(t, active) if use else []
-    _synced[t.id] = (_fingerprint(t, wanted, use), time.monotonic())
+    if ok:
+        _synced[t.id] = (_fingerprint(t, wanted, use), time.monotonic())
     _asking.pop(t.id, None)
     return ok
+
+
+def _landed(t, client, on_tv, sure=True):
+    """The photo an upload that lost its reply left on the TV, if it can be told apart.
+
+    One new photo is it, unless an earlier lost upload in the pass never turned up
+    (``sure=False``): it could be that one. Otherwise which is which can't be known: they
+    all go, and the photos get sent again.
+    """
+    deadline = time.monotonic() + LANDED_WAIT
+    while True:
+        new = client.my_photos() - on_tv
+        if len(new) == 1 and sure:
+            cid = new.pop()
+            on_tv.add(cid)
+            log.info("%s: kept %s; the TV didn't confirm it", t, cid)
+            return cid
+        if new:
+            client.delete(new)
+            log.info("%s: took off %d photo(s) the TV didn't confirm", t, len(new))
+            return None
+        if time.monotonic() >= deadline:
+            log.info("%s: a photo the TV didn't confirm never showed up", t)
+            return None
+        time.sleep(LANDED_POLL)
 
 
 def _keep_off(photo, t):
@@ -289,13 +320,23 @@ def _sync(t, client, wanted, now, use=True):
     if todo:
         # Counted against everything the TV gets, so a resumed sync doesn't look like a fresh start.
         _uploading[t.id] = [len(wanted) - len(todo), len(wanted)]
+    lost, late = 0, False
     for p in todo:
         try:
             data = service.read_image(p)
         except FileNotFoundError:  # deleted while this sync ran; it goes next pass
             _uploading[t.id][1] -= 1
             continue
-        cid = client.upload(images.for_tv(data))
+        try:
+            cid = client.upload(images.for_tv(data))
+        except tvlib.ReplyLost:
+            lost += 1
+            cid = _landed(t, client, on_tv, sure=not late)
+            if not cid:
+                if lost >= MAX_LOST:
+                    raise
+                late = True
+                continue  # it goes next pass
         if not cid:
             raise tvlib.TVError("The TV didn't accept a photo")
         Placement.objects.create(photo=p, tv=t, content_id=cid, framed=True)
@@ -303,6 +344,12 @@ def _sync(t, client, wanted, now, use=True):
         on_tv.add(cid)
         uploaded.append(p)
         _uploading[t.id][0] += 1
+    if late:
+        # A lost upload whose photo turned up after Frame stopped looking for it.
+        strays = client.my_photos() - on_tv
+        if strays:
+            client.delete(strays)
+            log.info("%s: took off %d photo(s) the TV didn't confirm", t, len(strays))
 
     # 3. Show a just-added photo right away (otherwise it waits its turn in the
     # slideshow), and never leave a photo that's no longer wanted on screen.
@@ -344,4 +391,4 @@ def _sync(t, client, wanted, now, use=True):
 
     _mark(t, online=True, last_seen=now, last_sync=now, error="",
           unmanaged=len(on_tv - ours), slideshow=t.slideshow)
-    return True
+    return not late  # a skipped photo goes on the next pass, not in RECHECK

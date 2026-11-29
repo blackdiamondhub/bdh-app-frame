@@ -23,11 +23,17 @@ PAIR_TIMEOUT = ALLOW_WAIT
 #: Longest one request to a TV may take. samsungtvws waits for its reply with no overall
 #: limit, so a TV that drops a reply (seen mid-upload) would otherwise hang the worker for good.
 CALL_DEADLINE = 60
-UPLOAD_DEADLINE = 180
+#: An upload takes ~5 s. Now and then a TV (Master Bedroom, every few photos) keeps the
+#: photo but never says so; waiting longer doesn't help.
+UPLOAD_DEADLINE = 45
 
 
 class TVError(Exception):
     pass
+
+
+class ReplyLost(TVError):
+    """The TV went quiet during an upload. It has usually kept the photo anyway."""
 
 
 class Offline(TVError):
@@ -350,7 +356,7 @@ class FrameClient:
         art.connection = conn
         return art
 
-    def _call(self, fn, *args, deadline=None, **kw):
+    def _call(self, fn, *args, deadline=None, expired=TVError, **kw):
         self._expired = False
         limit = (deadline or CALL_DEADLINE) + (ALLOW_WAIT if self._art is None else 0)
         timer = threading.Timer(limit, self._abort)
@@ -365,7 +371,7 @@ class FrameClient:
             connected = getattr(self._art, "connection", None) is not None
             self.close()
             if self._expired:
-                raise TVError("The TV stopped answering") from exc
+                raise expired("The TV stopped answering") from exc
             text = str(exc)
             if "unauthorized" in text.lower() or "ms.channel.unauthorized" in text:
                 raise NotPaired(text) from exc
@@ -389,7 +395,7 @@ class FrameClient:
     def upload(self, data):
         # Never a matte: the art app crashes (error 40000) on a matted non-16:9 photo.
         return self._call(lambda a: a.upload(data, file_type="JPEG", matte="none", portrait_matte="none"),
-                          deadline=UPLOAD_DEADLINE)
+                          deadline=UPLOAD_DEADLINE, expired=ReplyLost)
 
     def delete(self, content_ids):
         ids = list(content_ids)
