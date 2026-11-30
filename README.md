@@ -40,6 +40,24 @@ Photos are sent to the TVs as 3840×2160 with the whole photo in the middle and 
 filling the sides, never with a TV matte: Frame TVs crop non-16:9 photos, and their art app
 crashes (error 40000) on a matted non-16:9 photo.
 
+## Away and home
+
+Frame takes part in the hub's away/preparing/home (occupancy) requests:
+
+- **Away**: Frame's photos come off every TV (so nobody finds them in a TV's Art menu while the
+  lodge is empty), the slideshow stops, the TV goes to standby and, if it has an outlet, the
+  outlet is turned off. A TV Frame can't reach that still has Frame's photos on it gets its outlet
+  turned back on until they are cleared. No photos go up while away.
+- **Preparing / home**: outlets back on, photos back up, and each TV left on or in standby as it
+  was before away (on, if Frame didn't see it).
+- A new guest stay starting while away brings Frame home by itself.
+- The hub shows how far along it is, e.g. "4 of 5 TVs cleared". Work still going after 10 minutes
+  (away) or an hour (home) is reported as partial, and Frame keeps trying.
+
+**Outlets** are optional: on the TVs page an admin picks the Home Assistant switch each TV is
+plugged into. Frame only turns outlets on and off for away and home (needs `ha.read:switch.*`,
+`ha.call:switch.turn_on` and `ha.call:switch.turn_off`).
+
 ## Network
 
 The app needs `lan` (install with `--allow-lan`). Guest phones reach the app's port on the hub,

@@ -38,6 +38,14 @@ class TV(models.Model):
     unmanaged = models.IntegerField(default=0)
     # The slideshow last set on the TV ("off" or "<minutes>:<shuffle 0|1>").
     slideshow = models.CharField(max_length=20, blank=True)
+    # The Home Assistant switch the TV is plugged into (optional): Frame turns it off
+    # when the lodge is away and back on before people arrive.
+    socket = models.CharField(max_length=255, blank=True)
+    # The Occupancy.gen whose away/home work is finished on this TV.
+    occ_gen = models.IntegerField(default=0)
+    # On ("on") or in standby ("standby") when the lodge went away: how it's left
+    # once it's back. "" = not known.
+    occ_power = models.CharField(max_length=10, blank=True)
     added_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -102,3 +110,22 @@ class Placement(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["tv", "content_id"], name="frame_placement_tv_content")]
+
+
+class Occupancy(models.Model):
+    """The lodge's away/preparing/home state as last asked of Frame (one row)."""
+
+    state = models.CharField(max_length=10, default="home")
+    request_id = models.CharField(max_length=64, null=True, blank=True)
+    phase = models.CharField(max_length=10, default="done")
+    detail = models.CharField(max_length=300, blank=True)
+    updated = models.DateTimeField(null=True, blank=True)
+    arrival = models.DateTimeField(null=True, blank=True)
+    # Bumped whenever the target flips between away and not away (preparing and home
+    # are the same work for Frame); a TV is done when its occ_gen matches.
+    gen = models.IntegerField(default=0)
+    since = models.DateTimeField(null=True, blank=True)
+    # When it went away and the stay current then: "" none, "?" the hub couldn't say.
+    # A different stay starting later brings Frame home by itself.
+    away_at = models.DateTimeField(null=True, blank=True)
+    away_stay_key = models.CharField(max_length=64, blank=True)

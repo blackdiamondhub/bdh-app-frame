@@ -37,6 +37,38 @@ _pair_lock = threading.Lock()
 _synced = {}  # tv id -> (fingerprint, time.monotonic()) of the last good sync
 _restart = set()  # tv ids to put back on a photo with the slideshow running
 _uploading = {}  # tv id -> [sent, total] while photos are going up
+#: A TV that dropped off the network is left alone until it has answered this long:
+#: one whose outlet just came back on is still starting up.
+SETTLE = 180
+_down = set()  # tv ids seen unreachable since Frame started
+_up_since = {}  # tv id -> time.monotonic() it started answering again
+
+
+class Abort(Exception):
+    """The lodge is going away: stop sending photos."""
+
+
+def note_offline(tv_id):
+    _down.add(tv_id)
+    _up_since.pop(tv_id, None)
+
+
+def settled(tv_id):
+    """False while a TV that was unreachable hasn't answered for :data:`SETTLE` yet."""
+    if tv_id not in _down:
+        return True
+    since = _up_since.setdefault(tv_id, time.monotonic())
+    if time.monotonic() - since < SETTLE:
+        return False
+    _down.discard(tv_id)
+    _up_since.pop(tv_id, None)
+    return True
+
+
+def _going_away():
+    from . import occupancy
+
+    return occupancy.going_away()
 
 
 def uploading(tv_id):
@@ -156,6 +188,8 @@ def sync_all(active=None):
     for t in TV.objects.all():
         if t.host.startswith(discovery.MOVED):
             continue
+        if _going_away():
+            return
         use = discovery.enabled(t, skip)
         # A TV an admin excluded still gets Frame's photos taken off it.
         if not use and not t.placements.exists():
@@ -178,6 +212,7 @@ def sync_tv(t, active=None, use=True):
         d = tvlib.describe(t.host)
     except tvlib.Offline:
         _synced.pop(t.id, None)
+        note_offline(t.id)
         if t.online:
             _mark(t, online=False)
         return False
@@ -186,6 +221,8 @@ def sync_tv(t, active=None, use=True):
     if not d["on"]:
         _synced.pop(t.id, None)  # it may lose its slideshow while off: check it all when it's back
         _mark(t, online=False, asleep=True)
+        return False
+    if not settled(t.id):
         return False
     if t.asleep:
         _mark(t, asleep=False)
@@ -211,6 +248,10 @@ def sync_tv(t, active=None, use=True):
     client = tvlib.client(t.host, t.token)
     try:
         ok = _sync(t, client, wanted, now, use)
+    except Abort:
+        _synced.pop(t.id, None)
+        log.info("%s: stopped sending photos; the lodge is going away", t)
+        return False
     except tvlib.NotPaired as exc:
         _synced.pop(t.id, None)
         _mark(t, online=True, last_seen=now, token="", error="The TV stopped allowing Frame; it will ask again")
@@ -320,8 +361,11 @@ def _sync(t, client, wanted, now, use=True):
     if todo:
         # Counted against everything the TV gets, so a resumed sync doesn't look like a fresh start.
         _uploading[t.id] = [len(wanted) - len(todo), len(wanted)]
-    lost, late = 0, False
+    lost, late, aborted = 0, False, False
     for p in todo:
+        if _going_away():
+            aborted = True
+            break
         try:
             data = service.read_image(p)
         except FileNotFoundError:  # deleted while this sync ran; it goes next pass
@@ -350,6 +394,8 @@ def _sync(t, client, wanted, now, use=True):
         if strays:
             client.delete(strays)
             log.info("%s: took off %d photo(s) the TV didn't confirm", t, len(strays))
+    if aborted:
+        raise Abort
 
     # 3. Show a just-added photo right away (otherwise it waits its turn in the
     # slideshow), and never leave a photo that's no longer wanted on screen.
