@@ -48,8 +48,8 @@ Frame takes part in the hub's away/preparing/home (occupancy) requests:
   lodge is empty), the slideshow stops, the TV goes to standby and, if it has an outlet, the
   outlet is turned off. A TV Frame can't reach that still has Frame's photos on it gets its outlet
   turned back on until they are cleared. No photos go up while away.
-- **Preparing / home**: outlets back on, photos back up, and each TV left on or in standby as it
-  was before away (on, if Frame didn't see it).
+- **Preparing / home**: outlets back on, the stay's photos back up (family photos for an owner
+  stay), then every TV goes to standby. Frame doesn't remember how a TV was before away.
 - A new guest stay starting while away brings Frame home by itself.
 - The hub shows how far along it is, e.g. "4 of 5 TVs cleared". Work still going after 10 minutes
   (away) or an hour (home) is reported as partial, and Frame keeps trying.

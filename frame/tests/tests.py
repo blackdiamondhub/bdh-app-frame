@@ -3,7 +3,7 @@ import json
 import pathlib
 import shutil
 import tempfile
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -1654,8 +1654,6 @@ class OccupancyTests(Base):
             self.assertEqual(FakeTV.tvs[t.host]["slideshow"], (0, False))
         self.assertFalse(Placement.objects.exists())
         self.assertEqual(self.ha.states, {"switch.a": "off", "switch.b": "off"})
-        self.assertEqual(sorted(TV.objects.values_list("host", "occ_power")),
-                         [("10.0.0.1", "on"), ("10.0.0.2", "standby")])
         # Nothing goes back up while away, even if a TV is turned back on.
         self.offline.clear()
         FakeTV.tvs[a.host]["standby"] = False
@@ -1665,7 +1663,7 @@ class OccupancyTests(Base):
         self.assertFalse(Placement.objects.exists())
         self.assertEqual(self.photos(a), ["MY_F0001"])
 
-    def test_home_turns_outlets_on_and_puts_photos_and_power_back(self):
+    def test_home_turns_outlets_on_puts_photos_back_and_leaves_tvs_in_standby(self):
         a, b = self.two_tvs_with_photos()
         self.ask("away")
         self.work()
@@ -1680,9 +1678,38 @@ class OccupancyTests(Base):
         for t in (a, b):
             self.assertEqual(len(self.photos(t)), 3)
         self.assertEqual(Placement.objects.count(), 4)
-        self.assertFalse(FakeTV.tvs[a.host]["standby"])  # it was on
-        self.assertTrue(FakeTV.tvs[b.host]["standby"])  # it was off
-        self.assertEqual(set(TV.objects.values_list("occ_power", flat=True)), {""})
+        # Every TV ends in standby, whatever it was before away (a was on, b was off).
+        self.assertTrue(FakeTV.tvs[a.host]["standby"])
+        self.assertTrue(FakeTV.tvs[b.host]["standby"])
+
+    def test_home_for_a_guest_stay_puts_no_family_photos_up(self):
+        t = self.tv()
+        self.plug(t, "switch.t")
+        self.family(2)
+        sync.sync_all()
+        self.ask("away")
+        self.work()
+        self.assertFalse(Placement.objects.exists())
+        self.hub_stay = cur(arrival=timezone.now() + timedelta(minutes=1))
+        self.work(3)  # the guests' stay brings Frame home by itself
+        self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
+        self.assertEqual(self.ha.states["switch.t"], "on")
+        self.assertEqual(self.photos(t), ["MY_F0001"])  # the TV's own photo, no family ones
+        self.assertTrue(FakeTV.tvs[t.host]["standby"])
+
+    def test_a_left_alone_tv_gets_its_outlet_back_on_but_is_not_touched(self):
+        t = self.tv()
+        self.plug(t, "switch.t")
+        self.ask("away")
+        self.work()
+        self.assertEqual(self.ha.states["switch.t"], "off")
+        self.settings["skip_tvs"] = f'["host:{t.host}"]'
+        self.ask("home")
+        offs, ons = self.power_off.call_count, self.power_on.call_count
+        self.work(2)
+        self.assertEqual(self.ha.states["switch.t"], "on")
+        self.assertEqual((self.power_off.call_count, self.power_on.call_count), (offs, ons))
+        self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
 
     def test_a_tv_frame_cant_reach_still_gets_cleared(self):
         a, b = self.tv("10.0.0.1"), self.tv("10.0.0.2")
@@ -1843,13 +1870,12 @@ class OccupancyTests(Base):
         self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
         self.assertEqual(len(self.photos(t)), 2)
 
-    def test_a_tv_frame_never_saw_on_goes_back_to_standby(self):
+    def test_a_tv_woken_for_home_ends_in_standby(self):
         t = self.tv()
         TV.objects.filter(id=t.id).update(mac="00:11:22:33:44:55")
         self.offline.add(t.host)  # asleep long enough to drop off the network
         self.ask("away")
         self.work()
-        self.assertEqual(TV.objects.get().occ_power, "standby")
         self.ask("home")
         self.work()
         self.wake_on_lan.assert_called_once_with(t.host, "00:11:22:33:44:55")
@@ -1862,16 +1888,16 @@ class OccupancyTests(Base):
         self.assertEqual(len(self.photos(t)), 2)
         self.assertTrue(FakeTV.tvs[t.host]["standby"])
 
-    def test_a_tv_somebody_turned_on_stays_on(self):
+    def test_a_tv_on_when_home_arrives_still_goes_to_standby(self):
         t = self.tv()
         FakeTV.tvs[t.host]["standby"] = True
         self.ask("away")
         self.work()
-        FakeTV.tvs[t.host]["standby"] = False  # someone's watching it
+        FakeTV.tvs[t.host]["standby"] = False  # turned on while away
         self.ask("home")
         self.work()
         self.assertEqual(self.status()[1], "done")
-        self.assertFalse(FakeTV.tvs[t.host]["standby"])
+        self.assertTrue(FakeTV.tvs[t.host]["standby"])
 
     def test_a_tv_left_alone_goes_back_to_standby_after_clearing(self):
         t = self.tv()
