@@ -43,9 +43,6 @@ class TV(models.Model):
     socket = models.CharField(max_length=255, blank=True)
     # The Occupancy.gen whose away/home work is finished on this TV.
     occ_gen = models.IntegerField(default=0)
-    # On ("on") or in standby ("standby") when the lodge went away: how it's left
-    # once it's back. "" = not known.
-    occ_power = models.CharField(max_length=10, blank=True)
     added_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -6,8 +6,9 @@ outlet (a Home Assistant switch, set on the TVs page) is turned off. A TV
 Frame can't reach that still holds Frame's photos gets its outlet turned back
 on until they are cleared.
 
-Preparing and home are the same for Frame: outlets back on, photos back up,
-and each TV left on or in standby as it was before the lodge went away.
+Preparing and home are the same for Frame: outlets back on, the stay's photos
+back up, then the TV goes to standby (see :func:`_arrived`). Frame doesn't
+remember how a TV was before away: every TV ends up the same way.
 
 The hook only records the request; the worker does the work and keeps at it
 until every TV is there. A different stay starting while away brings Frame
@@ -45,7 +46,7 @@ _problems = {}  # tv id -> (why it isn't there yet, stuck)
 _woke = {}  # tv id -> time.monotonic() of the last Wake-on-LAN
 _first_woke = {}  # tv id -> time.monotonic() of the first Wake-on-LAN for this request
 _socket_on = {}  # tv id -> time.monotonic() Frame turned its outlet on
-_powered = set()  # tv ids Frame turned on to get them home (they go back to standby after)
+_powered = set()  # tv ids Frame turned on to clear them (they go back to standby after)
 
 
 def row():
@@ -109,8 +110,6 @@ def _set(state, request_id, arrival=None):
             o.since = now
             o.phase, o.detail = occ.WORKING, "Starting"
             if state == occ.AWAY:
-                # occ_power is kept: it is only cleared once a TV is home again, so a
-                # TV still on its way home keeps what it was before the last away.
                 o.away_at, o.away_stay_key = now, _stay_key()
         o.save()
     log.info("Occupancy: %s (%s)%s", state, request_id, "" if flip else "; nothing new for the TVs")
@@ -258,21 +257,12 @@ def _socket_off(t):
     return _DONE if _set_socket(t, False) else _problem(t, "its outlet didn't answer")
 
 
-def _note_power(t, value):
-    """Remember how the TV was before away (the first look wins)."""
-    if not t.occ_power:
-        t.occ_power = value
-        TV.objects.filter(id=t.id).update(occ_power=value)
-
-
 def _away(t, use):
     has = Placement.objects.filter(tv=t).exists()
     if not use and not has:
         return _DONE  # left alone
     d = _probe(t)
     if d is None:
-        if use:
-            _note_power(t, power.STANDBY)  # off the network: it was off
         if not has:
             return _socket_off(t) if use else _DONE
         # Frame's photos are still on a TV it can't reach: power it up to clear them.
@@ -284,8 +274,6 @@ def _away(t, use):
         return _problem(t, "can't be reached; its photos are still on it", stuck=not _booting(t))
     if not sync.settled(t.id):
         return _problem(t, "starting up")
-    if use and t.id not in _socket_on:
-        _note_power(t, power.ON if d["on"] else power.STANDBY)
     if has:
         if not t.token:
             return _problem(t, "not paired; its photos can't be cleared", stuck=True)
@@ -338,12 +326,21 @@ def _clear(t):
     return not left
 
 
+def _arrived(t, active):
+    """How a TV is left once the lodge is home: in standby for now.
+
+    The place for anything a TV should show people as they arrive (e.g. a guest
+    welcome screen with the Wi-Fi QR code); ``active`` is the stay, if any.
+    """
+    _standby(t)
+
+
 def _home(t, active, use):
     if not use:
-        # Left alone since away: only undo what Frame did to it then.
-        if t.occ_power and t.socket and socket_state(t) == "off":
+        # Left alone: Frame doesn't touch the TV, but an outlet still off (from an
+        # away before the TV was left alone) comes back on.
+        if t.socket and socket_state(t) == "off":
             _set_socket(t, True)
-        TV.objects.filter(id=t.id).update(occ_power="")
         return _DONE
     if t.socket and socket_state(t) == "off" and not _booting(t):
         # Only "off" is off: an unavailable switch may still be powering the TV.
@@ -360,17 +357,11 @@ def _home(t, active, use):
         if not d["on"]:
             tvlib.power_on(t.host, t.token, t.ip_token, t.mac)
             TV.objects.filter(id=t.id).update(online=True, asleep=False)
-            _powered.add(t.id)
         t = TV.objects.get(id=t.id)
         if not sync.sync_tv(t, active, use=True):
             return _problem(t, TV.objects.get(id=t.id).error or "sending photos")
-        # Back to standby unless it was on before away, but only a TV Frame turned on:
-        # one somebody turned on meanwhile stays on.
-        if t.occ_power != power.ON and (t.id in _powered or t.id in _socket_on):
-            _standby(t)
-    TV.objects.filter(id=t.id).update(occ_power="")
+        _arrived(t, active)
     _socket_on.pop(t.id, None)
-    _powered.discard(t.id)
     return _DONE
 
 def reset():
