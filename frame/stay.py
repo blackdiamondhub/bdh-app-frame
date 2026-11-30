@@ -17,6 +17,7 @@ class Current:
     guest: str
     checkout: datetime | None
     owner: bool
+    arrival: datetime | None = None
 
 
 def current():
@@ -30,4 +31,5 @@ def current():
     if found is None:
         return None
     stay = found.stay
-    return Current(key=found.key, guest=stay.guest or "", checkout=stay.checkout, owner=bool(stay.owner))
+    return Current(key=found.key, guest=stay.guest or "", checkout=stay.checkout, owner=bool(stay.owner),
+                   arrival=getattr(stay, "arrival", None))

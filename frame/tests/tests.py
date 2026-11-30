@@ -15,8 +15,8 @@ from PIL import Image
 
 from bdh_sdk.storage import set_state_backend
 from bdh_sdk.testing import assert_plugin_importable
-from frame import discovery, images, power, service, stay, sync, tv as tvlib, views, worker
-from frame.models import FAMILY, GUEST, TV, GuestStay, Photo, Placement
+from frame import discovery, images, occupancy, power, service, stay, sync, tv as tvlib, views, worker
+from frame.models import FAMILY, GUEST, TV, GuestStay, Occupancy, Photo, Placement
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UTC = dt_timezone.utc
@@ -45,6 +45,8 @@ class FakeTV:
 
     def my_photos(self):
         self.tv["log"].append("list")
+        if self.tv.get("standby"):
+            raise tvlib.TVError("The TV is in standby")
         if self.tv.get("fail"):
             f = self.tv["fail"]
             raise f if isinstance(f, Exception) else tvlib.TVError(f)
@@ -110,9 +112,9 @@ def make_fake_tv(host, photos=("MY_F0001",), current="MY_F0001"):
     return FakeTV.tvs[host]
 
 
-def cur(key="k1", guest="Henderson family", checkout=None, owner=False):
+def cur(key="k1", guest="Henderson family", checkout=None, owner=False, arrival=None):
     return stay.Current(key=key, guest=guest, checkout=checkout or datetime(2026, 11, 29, 11, tzinfo=UTC),
-                        owner=owner)
+                        owner=owner, arrival=arrival)
 
 
 class Base(TestCase):
@@ -145,6 +147,13 @@ class Base(TestCase):
         sync._synced.clear()
         sync._restart.clear()
         sync._uploading.clear()
+        sync._down.clear()
+        sync._up_since.clear()
+        occupancy.reset()
+        service.last_seen = None
+        p_settle = patch("frame.sync.SETTLE", 0)  # a TV back on the network is used straight away
+        p_settle.start()
+        self.addCleanup(p_settle.stop)
         p_re = patch("frame.sync.RECHECK", 0)  # every sync visits the TV unless a test says otherwise
         p_re.start()
         self.addCleanup(p_re.stop)
@@ -1529,3 +1538,400 @@ class NoNativeDialogTests(SimpleTestCase):
                 if not re.search(r"\.%s\b|\[data-%s[\]=]|dataset\.%s\b" % (camel, a, camel), alljs):
                     missing.append("%s: data-%s" % (name, a))
         self.assertEqual(missing, [])
+
+
+class FakeHA:
+    """Home Assistant as the broker shows it to Frame: switches the TVs are plugged into."""
+
+    def __init__(self, test):
+        self.test = test
+        self.states = {}
+        self.calls = []
+
+    def get_entity_state(self, entity_id, **kw):
+        s = self.states.get(entity_id)
+        return {"entity_id": entity_id, "state": s} if s else None
+
+    def call_service(self, domain, service_name, entity_id, extra=None, **kw):
+        self.calls.append((domain, service_name, entity_id))
+        on = service_name == "turn_on"
+        self.states[entity_id] = "on" if on else "off"
+        host = self.test.plugged.get(entity_id)
+        if host:
+            if on:
+                self.test.offline.discard(host)
+                FakeTV.tvs[host]["standby"] = True  # a TV comes back from a power cut in standby
+            else:
+                self.test.offline.add(host)
+        return True, None
+
+    def get_all_states(self, **kw):
+        return [{"entity_id": e, "state": s, "attributes": {"friendly_name": e.split(".")[1].replace("_", " ")}}
+                for e, s in self.states.items()]
+
+
+class OccupancyTests(Base):
+    """Away: Frame's photos off every TV, TVs and their outlets off. Home: all back as it was."""
+
+    def setUp(self):
+        super().setUp()
+        from bdh_sdk import ha
+
+        self.admin = get_user_model().objects.create_user("stefan", password="x", is_staff=True)
+        self.c = Client()
+        self.offline, self.plugged, self.n = set(), {}, 0
+        self.ha = FakeHA(self)
+        ha.set_backend(self.ha)
+        self.addCleanup(ha.set_backend, None)
+
+        def describe(host):
+            if host in self.offline:
+                raise tvlib.Offline("gone")
+            fake = FakeTV.tvs.get(host)
+            return {"uid": "", "name": "Living Room", "model": "QN55LS03", "frame": True,
+                    "on": bool(fake) and not fake.get("standby")}
+
+        def power_on(host, token="", ip_token="", mac=""):
+            FakeTV.tvs[host]["standby"] = False
+
+        def power_off(host, token="", ip_token=""):
+            FakeTV.tvs[host]["standby"] = True
+
+        for name, fn in (("frame.tv.describe", describe), ("frame.tv.power_on", power_on),
+                         ("frame.tv.power_off", power_off), ("frame.tv.wake_on_lan", None)):
+            p = patch(name, side_effect=fn)
+            setattr(self, name.rsplit(".", 1)[1], p.start())
+            self.addCleanup(p.stop)
+        p = patch("frame.service.wake_worker")
+        self.wake = p.start()
+        self.addCleanup(p.stop)
+
+    def plug(self, t, entity, state="on"):
+        TV.objects.filter(id=t.id).update(socket=entity)
+        self.ha.states[entity] = state
+        self.plugged[entity] = t.host
+        if state == "off":
+            self.offline.add(t.host)
+
+    def ask(self, state):
+        self.n += 1
+        occupancy.request(state, f"r{self.n}")
+
+    def work(self, times=1):
+        for _ in range(times):
+            occupancy.work(service.evaluate())
+
+    def status(self):
+        s = occupancy.status()
+        return (s.state, s.phase, s.detail)
+
+    def photos(self, t):
+        return FakeTV.tvs[t.host]["photos"]
+
+    def two_tvs_with_photos(self):
+        a, b = self.tv("10.0.0.1"), self.tv("10.0.0.2")
+        TV.objects.filter(id=b.id).update(name="Office")
+        self.plug(a, "switch.a")
+        self.plug(b, "switch.b")
+        self.family(2)
+        sync.sync_all()
+        self.assertEqual(Placement.objects.count(), 4)
+        FakeTV.tvs[b.host]["standby"] = True  # the office TV was off
+        return a, b
+
+    def test_away_clears_photos_and_turns_tvs_and_outlets_off(self):
+        a, b = self.two_tvs_with_photos()
+        self.wake.reset_mock()
+        self.ask("away")
+        self.assertEqual(self.status(), ("away", "working", "0 of 2 TVs cleared"))
+        self.wake.assert_called_once()
+        self.assertEqual(occupancy.interval(), occupancy.WORK_INTERVAL)
+        self.work()
+        self.assertEqual(self.status(), ("away", "done", "All 2 TVs cleared"))
+        self.assertIsNone(occupancy.interval())
+        for t in (a, b):
+            self.assertEqual(self.photos(t), ["MY_F0001"])  # the TV's own photo stays
+            self.assertEqual(FakeTV.tvs[t.host]["slideshow"], (0, False))
+        self.assertFalse(Placement.objects.exists())
+        self.assertEqual(self.ha.states, {"switch.a": "off", "switch.b": "off"})
+        self.assertEqual(sorted(TV.objects.values_list("host", "occ_power")),
+                         [("10.0.0.1", "on"), ("10.0.0.2", "standby")])
+        # Nothing goes back up while away, even if a TV is turned back on.
+        self.offline.clear()
+        FakeTV.tvs[a.host]["standby"] = False
+        with patch("frame.worker._discover_if_due"):
+            worker.tick()
+        sync.sync_all()
+        self.assertFalse(Placement.objects.exists())
+        self.assertEqual(self.photos(a), ["MY_F0001"])
+
+    def test_home_turns_outlets_on_and_puts_photos_and_power_back(self):
+        a, b = self.two_tvs_with_photos()
+        self.ask("away")
+        self.work()
+        self.ask("home")
+        self.assertEqual(self.status(), ("home", "working", "0 of 2 TVs ready"))
+        self.work()  # outlets on; the TVs start up
+        self.assertEqual(self.ha.states, {"switch.a": "on", "switch.b": "on"})
+        self.assertEqual(self.status(), ("home", "working",
+                                         "0 of 2 TVs ready; Living Room: starting up; Office: starting up"))
+        self.work()
+        self.assertEqual(self.status(), ("home", "done", "All 2 TVs ready"))
+        for t in (a, b):
+            self.assertEqual(len(self.photos(t)), 3)
+        self.assertEqual(Placement.objects.count(), 4)
+        self.assertFalse(FakeTV.tvs[a.host]["standby"])  # it was on
+        self.assertTrue(FakeTV.tvs[b.host]["standby"])  # it was off
+        self.assertEqual(set(TV.objects.values_list("occ_power", flat=True)), {""})
+
+    def test_a_tv_frame_cant_reach_still_gets_cleared(self):
+        a, b = self.tv("10.0.0.1"), self.tv("10.0.0.2")
+        TV.objects.filter(id=b.id).update(name="Office")
+        self.family(1)
+        sync.sync_all()
+        self.plug(a, "switch.a", "off")  # someone switched it off with Frame's photos on it
+        self.offline.add(b.host)  # no outlet and not answering
+        self.ask("away")
+        self.work()
+        self.assertEqual(self.ha.states["switch.a"], "on")
+        self.assertEqual(self.status(), ("away", "working",
+                                         "0 of 2 TVs cleared; Living Room: turned its outlet on to clear it; "
+                                         "Office: can't be reached; its photos are still on it"))
+        self.work()
+        self.assertEqual(self.photos(a), ["MY_F0001"])
+        self.assertEqual(self.ha.states["switch.a"], "off")
+        # Only a TV Frame can do nothing about is left: say so now, keep trying.
+        self.assertEqual(self.status(), ("away", "partial",
+                                         "1 of 2 TVs cleared; Office: can't be reached; its photos are still on it"))
+        self.offline.discard(b.host)
+        self.work()
+        self.assertEqual(self.photos(b), ["MY_F0001"])
+        self.assertEqual(self.status(), ("away", "done", "All 2 TVs cleared"))
+
+    def test_slow_work_is_partial_after_the_deadline(self):
+        from datetime import timedelta
+
+        t = self.tv()
+        self.family(1)
+        sync.sync_all()
+        sync.note_offline(t.id)  # just came back: it gets time to start up
+        with patch("frame.sync.SETTLE", 600):
+            self.ask("away")
+            self.work()
+            self.assertEqual(self.status(), ("away", "working", "0 of 1 TVs cleared; Living Room: starting up"))
+            Occupancy.objects.update(since=timezone.now() - timedelta(seconds=occupancy.AWAY_PARTIAL))
+            occupancy.refresh()
+            self.assertEqual(self.status()[1], "partial")
+        self.work()
+        self.assertEqual(self.status(), ("away", "done", "The TV is cleared"))
+
+    def test_going_away_stops_photos_mid_upload(self):
+        t = self.tv()
+        self.family(3)
+        fake = FakeTV.tvs[t.host]
+        fake["on_upload"] = lambda: (fake.pop("on_upload"), occupancy.request("away", "r-away"))
+        self.assertFalse(sync.sync_tv(t))
+        self.assertEqual(len([e for e in fake["log"] if e[0] == "upload"]), 1)
+        t.refresh_from_db()
+        self.assertEqual(t.error, "")  # stopping isn't a fault
+        sync.sync_all()
+        self.assertEqual(len([e for e in fake["log"] if e[0] == "upload"]), 1)
+        self.work()
+        self.assertEqual(self.photos(t), ["MY_F0001"])
+
+    def test_preparing_then_home_is_one_trip(self):
+        from bdh_sdk import occupancy as occ
+
+        t = self.tv()
+        self.plug(t, "switch.t")
+        self.family(1)
+        sync.sync_all()
+        self.ask("away")
+        self.work()
+        self.ask("preparing")
+        self.work(2)
+        self.assertEqual(self.status(), ("preparing", "done", "The TV is ready"))
+        calls, offs = len(self.ha.calls), self.power_off.call_count
+        self.ask("home")
+        self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
+        self.work()
+        self.assertEqual((len(self.ha.calls), self.power_off.call_count), (calls, offs))
+        self.wake.reset_mock()
+        occupancy.request("home", f"r{self.n}")  # the same request again
+        self.wake.assert_not_called()
+        for bad in (("gone", "x"), ("away", ""), ("away", None)):
+            with self.assertRaises(occ.BadRequest):
+                occupancy.request(*bad)
+        with self.assertRaises(occ.BadRequest):
+            occupancy.request("away", "x", arrival="soon")
+        self.assertEqual(occupancy.status().state, "home")
+
+    def test_a_new_stay_while_away_brings_frame_home(self):
+        self.tv()
+        self.hub_stay = cur("k1")
+        service.evaluate()
+        self.ask("away")
+        self.assertEqual(Occupancy.objects.get().away_stay_key, "k1")
+        self.work()  # checkout day: the stay that was on is still on
+        self.hub_stay = None
+        self.work()
+        self.assertEqual(occupancy.status().state, "away")
+        self.hub_stay = cur("k2", guest="Smiths")
+        self.work()
+        s = occupancy.status()
+        self.assertEqual((s.state, s.request_id), ("home", "auto:k2"))
+
+    def test_before_frame_hears_of_a_stay_only_a_later_arrival_counts(self):
+        from datetime import timedelta
+
+        self.tv()
+        self.ask("away")
+        o = Occupancy.objects.get()
+        self.assertEqual(o.away_stay_key, "?")
+        self.hub_stay = cur("k1", arrival=o.away_at - timedelta(days=1))
+        self.work()
+        self.assertEqual(occupancy.status().state, "away")
+        self.hub_stay = cur("k2", arrival=o.away_at + timedelta(hours=1))
+        self.work()
+        self.assertEqual(occupancy.status().state, "home")
+
+    def test_carries_on_after_a_restart(self):
+        a, b = self.tv("10.0.0.1"), self.tv("10.0.0.2")
+        self.family(1)
+        sync.sync_all()
+        self.offline.add(b.host)
+        self.ask("away")
+        self.work()
+        self.assertEqual(self.power_off.call_count, 1)
+        occupancy.reset()  # Frame restarted
+        sync._down.clear()
+        self.offline.discard(b.host)
+        self.work()
+        self.assertEqual(self.power_off.call_count, 2)  # only the TV that wasn't done
+        self.assertEqual(self.status(), ("away", "done", "All 2 TVs cleared"))
+
+    def test_no_tvs(self):
+        self.ask("away")
+        self.assertEqual(self.status(), ("away", "done", "No TVs"))
+
+    def test_a_tv_left_alone_only_loses_frames_photos(self):
+        t = self.tv()
+        self.plug(t, "switch.t")
+        self.family(1)
+        sync.sync_all()
+        self.settings["skip_tvs"] = f'["host:{t.host}"]'
+        self.ask("away")
+        self.work()
+        self.assertEqual(self.photos(t), ["MY_F0001"])
+        self.assertEqual((self.ha.calls, self.power_off.call_count), ([], 0))
+        self.assertEqual(self.status(), ("away", "done", "The TV is cleared"))
+        self.ask("home")
+        self.work()
+        self.assertEqual((self.ha.calls, self.power_off.call_count, self.power_on.call_count), ([], 0, 0))
+
+    def test_an_unavailable_switch_doesnt_hold_a_tv_up(self):
+        t = self.tv()
+        self.family(1)
+        sync.sync_all()
+        self.ask("away")
+        self.work()
+        self.plug(t, "switch.t", "unavailable")  # e.g. a Zigbee plug dropped off, still powering the TV
+        FakeTV.tvs[t.host]["standby"] = False
+        self.ask("home")
+        self.work()
+        self.assertEqual(self.ha.calls, [])
+        self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
+        self.assertEqual(len(self.photos(t)), 2)
+
+    def test_a_tv_frame_never_saw_on_goes_back_to_standby(self):
+        t = self.tv()
+        TV.objects.filter(id=t.id).update(mac="00:11:22:33:44:55")
+        self.offline.add(t.host)  # asleep long enough to drop off the network
+        self.ask("away")
+        self.work()
+        self.assertEqual(TV.objects.get().occ_power, "standby")
+        self.ask("home")
+        self.work()
+        self.wake_on_lan.assert_called_once_with(t.host, "00:11:22:33:44:55")
+        self.assertEqual(self.status()[1], "working")  # just woken: not stuck yet
+        self.offline.discard(t.host)
+        FakeTV.tvs[t.host]["standby"] = True
+        self.family(1)
+        self.work()
+        self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
+        self.assertEqual(len(self.photos(t)), 2)
+        self.assertTrue(FakeTV.tvs[t.host]["standby"])
+
+    def test_a_tv_somebody_turned_on_stays_on(self):
+        t = self.tv()
+        FakeTV.tvs[t.host]["standby"] = True
+        self.ask("away")
+        self.work()
+        FakeTV.tvs[t.host]["standby"] = False  # someone's watching it
+        self.ask("home")
+        self.work()
+        self.assertEqual(self.status()[1], "done")
+        self.assertFalse(FakeTV.tvs[t.host]["standby"])
+
+    def test_a_tv_left_alone_goes_back_to_standby_after_clearing(self):
+        t = self.tv()
+        self.family(1)
+        sync.sync_all()
+        self.settings["skip_tvs"] = f'["host:{t.host}"]'
+        FakeTV.tvs[t.host]["standby"] = True
+        self.ask("away")
+        self.work()
+        self.assertEqual(self.photos(t), ["MY_F0001"])
+        self.assertTrue(FakeTV.tvs[t.host]["standby"])
+        self.assertEqual(self.power_on.call_count, 1)
+
+    def test_a_tv_found_while_home_has_nothing_to_do(self):
+        self.tv()
+        self.ask("away")
+        self.ask("home")
+        self.work()
+        self.assertEqual(self.status(), ("home", "done", "The TV is ready"))
+        discovery.remember([{"uid": "uuid-den", "host": "10.0.0.9", "name": "Den", "model": "QN55"}])
+        self.assertEqual(TV.objects.get(uid="uuid-den").occ_gen, Occupancy.objects.get().gen)
+        occupancy.refresh()
+        self.assertEqual(self.status(), ("home", "done", "All 2 TVs ready"))
+        self.ask("away")
+        discovery.remember([{"uid": "uuid-den2", "host": "10.0.0.10", "name": "Den 2", "model": "QN55"}])
+        self.assertEqual(TV.objects.get(uid="uuid-den2").occ_gen, 0)  # away: it gets cleared too
+
+    def test_an_edited_booking_isnt_an_arrival(self):
+        from datetime import timedelta
+
+        self.tv()
+        self.hub_stay = cur("k1", arrival=timezone.now() - timedelta(days=2))
+        service.evaluate()
+        self.ask("away")
+        self.hub_stay = cur("k1-renamed", guest="Henderson-Smith family", arrival=self.hub_stay.arrival)
+        self.work()
+        self.assertEqual(occupancy.status().state, "away")
+
+    def test_hooks(self):
+        from frame.plugin import spec
+
+        self.assertEqual((spec.occupancy, spec.occupancy_status, spec.occupancy_label),
+                         ("frame.occupancy.request", "frame.occupancy.status", occupancy.LABEL))
+        self.assertIn("ha.call:switch.turn_off", spec.permissions)
+        self.assertEqual(self.status(), ("home", "done", ""))
+
+    def test_admin_picks_a_tvs_outlet(self):
+        t = self.tv()
+        self.ha.states = {"switch.lr_tv_socket": "on", "light.kitchen": "on"}
+        url = reverse("frame_tv_socket", args=[t.id])
+        self.assertEqual(self.c.post(url, {"socket": "switch.lr_tv_socket"}).status_code, 403)
+        self.c.force_login(self.admin)
+        r = self.c.get(reverse("frame_tvs"))
+        self.assertContains(r, "switch.lr_tv_socket")
+        self.assertNotContains(r, "light.kitchen")
+        r = self.c.post(url, {"socket": "switch.lr_tv_socket"})
+        self.assertEqual(r.json()["tvs"][0]["socket"], "switch.lr_tv_socket")
+        for bad in ("light.kitchen", "switch.a;b", "switch.LR", "switch."):
+            self.assertEqual(self.c.post(url, {"socket": bad}).status_code, 400, bad)
+        t.refresh_from_db()
+        self.assertEqual(t.socket, "switch.lr_tv_socket")
+        self.assertEqual(self.c.post(url, {"socket": ""}).json()["tvs"][0]["socket"], "")
+        self.assertEqual(self.c.post(reverse("frame_tv_socket", args=[999]), {"socket": ""}).status_code, 404)

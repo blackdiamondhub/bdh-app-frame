@@ -29,8 +29,13 @@ spec = PluginSpec(
                      icon="fas fa-tv"),
     ),
     api_version=2,
-    # Who is staying decides whether family or guest photos are on the TVs.
-    permissions=("stays.read",),
+    # Who is staying decides whether family or guest photos are on the TVs; the
+    # TVs' outlets (optional, set on the TVs page) are Home Assistant switches.
+    permissions=("stays.read", "ha.read:switch.*", "ha.call:switch.turn_on", "ha.call:switch.turn_off"),
+    # Away: photos off the TVs, TVs and their outlets off. Home: back as they were.
+    occupancy="frame.occupancy.request",
+    occupancy_status="frame.occupancy.status",
+    occupancy_label="TV photos",
     # The TVs are on the LAN (one is on another VLAN, reached through a UDM SNAT rule).
     network=NETWORK_LAN,
     # Keeps the TVs in step with the photos and ends guest stays at midnight.

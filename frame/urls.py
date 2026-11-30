@@ -16,6 +16,7 @@ urlpatterns = [
     path("api/tvs/scan/", views.api_tvs_scan, name="frame_tvs_scan"),
     path("api/tvs/<int:tv_id>/pair/", views.api_tv_pair, name="frame_tv_pair"),
     path("api/tvs/<int:tv_id>/power-pair/", views.api_tv_power_pair, name="frame_tv_power_pair"),
+    path("api/tvs/<int:tv_id>/socket/", views.api_tv_socket, name="frame_tv_socket"),
     path("qr.svg", views.qr, name="frame_qr"),
     path("thumb/<str:photo_id>.jpg", views.thumb, name="frame_thumb"),
     path("image/<str:photo_id>.jpg", views.image, name="frame_image"),

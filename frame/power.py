@@ -2,7 +2,8 @@
 
 Turning a TV on can take a minute (a sleeping TV's network has to wake first),
 so it runs on a thread and the pages poll :func:`pending` / :func:`failed`.
-Frame never touches the TVs' outlets: a TV it can't reach stays off.
+The TVs' outlets are only switched when the lodge goes away or comes home
+(see :mod:`frame.occupancy`): a TV the buttons can't reach stays off.
 """
 import logging
 import threading

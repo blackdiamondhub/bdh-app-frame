@@ -12,7 +12,7 @@ import time
 
 from django.db import close_old_connections
 
-from . import discovery, service, sync
+from . import discovery, occupancy, service, sync
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +83,12 @@ def tick():
     except Exception:  # noqa: BLE001
         log.exception("Checking the guest stay failed")
         return
-    sync.sync_all(active)
+    try:
+        occupancy.work(active)
+    except Exception:  # noqa: BLE001
+        log.exception("Away/home work failed")
+    if not occupancy.going_away():
+        sync.sync_all(active)
 
 
 def _loop():
@@ -94,7 +99,11 @@ def _loop():
             tick()
         except Exception:  # noqa: BLE001
             log.exception("Frame worker tick failed")
-        _wake.wait(INTERVAL)
+        try:
+            wait = occupancy.interval() or INTERVAL
+        except Exception:  # noqa: BLE001
+            wait = INTERVAL
+        _wake.wait(wait)
 
 
 def poke():

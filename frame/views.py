@@ -12,7 +12,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from bdh_sdk.auth import is_admin
 
-from . import discovery, images, power, service, sync, tv as tvlib, worker
+from . import discovery, images, occupancy, power, service, sync, tv as tvlib, worker
 from .models import FAMILY, GUEST, TV, GuestStay, Photo, Placement
 
 log = logging.getLogger(__name__)
@@ -433,28 +433,62 @@ def _tv_row(t, skip):
             "paired": bool(t.token), "left_alone": not discovery.enabled(t, skip), "error": t.error,
             "last_seen": t.last_seen.isoformat() if t.last_seen else None,
             "pair": sync.pair_status(t.id), "uploading": sync.uploading(t.id),
-            "asking_allow": sync.asking_allow(t.id),
+            "asking_allow": sync.asking_allow(t.id), "socket": t.socket,
             "ip_paired": bool(t.ip_token), "ip_pair": power.ip_pair_status(t.id), **_power(t)}
+
+
+def _occupancy():
+    o = occupancy.status()
+    return {"state": o.state, "phase": o.phase, "detail": o.detail}
 
 
 def _tvs_data():
     skip = discovery.skipped()
     tvs = [t for t in TV.objects.all() if not t.host.startswith(discovery.MOVED)]
     return {"tvs": [_tv_row(t, skip) for t in tvs], "looking": worker.discovering(),
-            "pair_seconds": tvlib.PAIR_TIMEOUT}
+            "pair_seconds": tvlib.PAIR_TIMEOUT, "occupancy": _occupancy()}
+
+
+def _switches():
+    """Home Assistant switches a TV can be plugged into: ``[[entity_id, name], ...]``."""
+    from bdh_sdk import ha
+
+    try:
+        states = ha.get_all_states()
+    except Exception:  # noqa: BLE001 - no HA (or no permission yet): no outlets to offer
+        log.info("Couldn't list Home Assistant switches", exc_info=True)
+        return []
+    out = [[s["entity_id"], str((s.get("attributes") or {}).get("friendly_name") or s["entity_id"])]
+           for s in states if isinstance(s, dict) and occupancy.SOCKET_RE.match(str(s.get("entity_id", "")))]
+    return sorted(out, key=lambda e: e[1].lower())
 
 
 @never_cache
 @require_GET
 def tvs_page(request):
     _admin_only(request)
-    return render(request, "frame/settings_tvs.html", {"active": "frame", "data": _tvs_data()})
+    return render(request, "frame/settings_tvs.html", {"active": "frame", "data": _tvs_data(),
+                                                       "switches": _switches()})
 
 
 @never_cache
 @require_GET
 def api_tvs(request):
     _admin_only(request)
+    return JsonResponse(_tvs_data())
+
+
+@require_POST
+def api_tv_socket(request, tv_id):
+    """Set (or clear) the Home Assistant switch a TV is plugged into."""
+    _admin_only(request)
+    t = TV.objects.filter(id=tv_id).first()
+    if t is None:
+        return _error("That TV is gone", 404)
+    socket = (request.POST.get("socket") or "").strip()
+    if socket and not occupancy.SOCKET_RE.match(socket):
+        return _error("Pick a switch from the list")
+    TV.objects.filter(id=t.id).update(socket=socket)
     return JsonResponse(_tvs_data())
 
 

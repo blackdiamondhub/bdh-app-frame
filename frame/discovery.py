@@ -106,7 +106,10 @@ def remember(found):
         t = TV.objects.filter(uid=d["uid"]).first() or TV.objects.filter(host=d["host"], uid="").first()
         if t is None:
             _vacate(d["host"])
-            added.append(TV.objects.create(uid=d["uid"], host=d["host"], name=d["name"][:80], model=d["model"]))
+            from . import occupancy
+
+            added.append(TV.objects.create(uid=d["uid"], host=d["host"], name=d["name"][:80], model=d["model"],
+                                           occ_gen=occupancy.new_tv_gen()))
             log.info("Found a Frame TV: %s at %s", d["name"], d["host"])
             continue
         changed = {}

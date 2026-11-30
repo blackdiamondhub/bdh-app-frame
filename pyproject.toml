@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-frame"
-version = "1.0.0b23"
+version = "1.0.0b24"
 description = "Black Diamond Hub app: family and guest photos on Samsung Frame TVs"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-    "bdh-sdk[qr]>=0.45,<1",
+    "bdh-sdk[qr]>=0.52,<1",
     "samsungtvws>=3.0",
     "Pillow>=10",
     "pillow-heif>=0.18",

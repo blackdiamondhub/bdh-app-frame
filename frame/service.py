@@ -76,6 +76,8 @@ def active_stay():
 
 
 _eval_lock = threading.Lock()
+#: What the hub last said about the current stay: (Current or None,) once it answered.
+last_seen = None
 
 
 def evaluate(now=None):
@@ -84,6 +86,7 @@ def evaluate(now=None):
     If the hub can't be asked, nothing changes (a stay never ends early because
     the hub was restarting).
     """
+    global last_seen
     now = now or timezone.now()
     with _eval_lock:
         active = active_stay()
@@ -95,6 +98,7 @@ def evaluate(now=None):
                 end_stay(active, now, "checkout passed")
                 return None
             return active
+        last_seen = (cur,)
         if cur is not None and not cur.owner:
             if active is not None and active.key != cur.key:
                 end_stay(active, now, "new guests arrived")
