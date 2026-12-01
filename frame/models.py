@@ -54,7 +54,7 @@ class TV(models.Model):
 
 class GuestStay(models.Model):
     """A guest stay as Frame sees it: from when the hub first reports it until
-    midnight after checkout, the owners arriving, or an admin ending it."""
+    midnight after checkout, an admin stay starting, or an admin ending it."""
 
     key = models.CharField(max_length=64, unique=True)
     guest = models.CharField(max_length=120, blank=True)

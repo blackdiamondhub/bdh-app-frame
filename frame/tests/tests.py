@@ -112,9 +112,9 @@ def make_fake_tv(host, photos=("MY_F0001",), current="MY_F0001"):
     return FakeTV.tvs[host]
 
 
-def cur(key="k1", guest="Henderson family", checkout=None, owner=False, arrival=None):
+def cur(key="k1", guest="Henderson family", checkout=None, admin=False, arrival=None):
     return stay.Current(key=key, guest=guest, checkout=checkout or datetime(2026, 11, 29, 11, tzinfo=UTC),
-                        owner=owner, arrival=arrival)
+                        admin=admin, arrival=arrival)
 
 
 class Base(TestCase):
@@ -193,11 +193,11 @@ class StayTests(Base):
         self.assertFalse(Photo.objects.filter(kind=GUEST).exists())
         self.assertEqual(list(service.storage().listdir("photos")[1]), [])
 
-    def test_owners_arriving_end_the_stay(self):
+    def test_an_admin_stay_ends_the_guest_stay(self):
         self.hub_stay = cur()
         gs = service.evaluate()
         service.add_photo(jpeg(), GUEST, stay_obj=gs)
-        self.hub_stay = cur(key="o1", owner=True)
+        self.hub_stay = cur(key="o1", admin=True)
         self.assertIsNone(service.evaluate())
         self.assertFalse(Photo.objects.exists())
 

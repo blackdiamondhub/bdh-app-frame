@@ -13,7 +13,7 @@ their slideshow, talking to the TVs directly over the LAN (samsungtvws, no Home 
   guest in the group can add or remove any of the group's photos and pick which TVs show them.
 - **After checkout**, at midnight (lodge time) after the checkout date, the stay's photos are
   permanently deleted from the hub and the TVs, and the guest link stops working. New guests
-  arriving or owners arriving end the stay straight away, and admins can end it early.
+  arriving or an admin stay starting end the stay straight away, and admins can end it early.
 - Uploads can be JPEG, PNG or HEIC. The upload pages accept HEIC so that iPhones send their
   originals instead of converting each photo to JPEG before the picker closes, which is slow.
 - Photos are resized to 4K JPEG on the hub before they go to a TV. Photos already on a TV that
@@ -48,7 +48,7 @@ Frame takes part in the hub's away/preparing/home (occupancy) requests:
   lodge is empty), the slideshow stops, the TV goes to standby and, if it has an outlet, the
   outlet is turned off. A TV Frame can't reach that still has Frame's photos on it gets its outlet
   turned back on until they are cleared. No photos go up while away.
-- **Preparing / home**: outlets back on, the stay's photos back up (family photos for an owner
+- **Preparing / home**: outlets back on, the stay's photos back up (family photos for an admin
   stay), then every TV goes to standby. Frame doesn't remember how a TV was before away.
 - A new guest stay starting while away brings Frame home by itself.
 - The hub shows how far along it is, e.g. "4 of 5 TVs cleared". Work still going after 10 minutes
