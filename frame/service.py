@@ -4,7 +4,7 @@ Family photos are on the TVs unless guests are staying. While they are, the
 TVs show only that stay's guest photos; family photos are deleted from the
 TVs (not just hidden, so guests can't find them in the TV's Art menu) and go
 back up after the stay. A guest stay ends at midnight after its checkout
-date (checkout times aren't strict), when the owners arrive, when different
+date (checkout times aren't strict), when an admin stay starts, when different
 guests arrive, or when an admin ends it. Guest photos are then deleted from
 the hub and the TVs for good.
 """
@@ -99,7 +99,7 @@ def evaluate(now=None):
                 return None
             return active
         last_seen = (cur,)
-        if cur is not None and not cur.owner:
+        if cur is not None and not cur.admin:
             if active is not None and active.key != cur.key:
                 end_stay(active, now, "new guests arrived")
                 active = None
@@ -114,8 +114,8 @@ def evaluate(now=None):
             return active
         if active is None:
             return None
-        if cur is not None and cur.owner:
-            end_stay(active, now, "owners arrived")
+        if cur is not None and cur.admin:
+            end_stay(active, now, "an admin stay started")
             return None
         ends = stay_ends(active)
         if ends is None or now >= ends:
